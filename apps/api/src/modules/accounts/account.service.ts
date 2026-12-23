@@ -97,10 +97,14 @@ function parsePeriodClosingDate(period: string, statementDay: number): Date {
 const dayMs = 86_400_000;
 
 /**
- * One statement's worth of items for a card-like account: one-shot purchases
- * made in the window closing on `closingDate`, plus any installment shares
- * due on the matching payment date. `period` ("YYYY-MM") picks a statement by
- * its closing month; omitted, it defaults to the next upcoming one.
+ * One statement's worth of items for a card-like account: the card's posted
+ * expenses made in the window closing on `closingDate` - one-shot purchases and
+ * the installments of installment purchases alike, each dated into the period
+ * it is billed in - plus, for older installment plans, any scheduled installment
+ * shares due on the matching payment date. `period` ("YYYY-MM") picks a
+ * statement by its closing month; omitted, it defaults to the next upcoming one.
+ * The window is by calendar (UTC) day, so a purchase on the statement day itself
+ * belongs to that statement.
  */
 export async function getAccountStatement(client: DbClient, accountId: string, period?: string) {
   const account = await client.query<{
@@ -122,16 +126,16 @@ export async function getAccountStatement(client: DbClient, accountId: string, p
   ));
   const dueDate = new Date(closingDate.getTime() + row.payment_due_offset_days * dayMs);
 
-  const purchases = await client.query<{ id: string; title: string; amount: string; date: Date }>(
+  const purchases = await client.query<{ id: string; title: string; amount: string; date: Date; installmentGroupId: string | null }>(
     `SELECT t.id,t.title,
        (SELECT e.amount::text FROM transaction_entries e WHERE e.transaction_id=t.id AND e.account_id=t.account_id LIMIT 1) AS amount,
-       t.transaction_date AS date
+       t.transaction_date AS date,t.installment_group_id AS "installmentGroupId"
      FROM transactions t
      WHERE t.account_id=$1 AND t.transaction_type='EXPENSE' AND t.status='POSTED' AND t.deleted_at IS NULL
-       AND t.transaction_date>$2 AND t.transaction_date<=$3
+       AND t.transaction_date>=$2 AND t.transaction_date<$3
        AND NOT EXISTS (SELECT 1 FROM scheduled_transactions st WHERE st.origin_transaction_id=t.id)
      ORDER BY t.transaction_date`,
-    [accountId, previousClosingDate.toISOString(), closingDate.toISOString()],
+    [accountId, new Date(previousClosingDate.getTime() + dayMs).toISOString(), new Date(closingDate.getTime() + dayMs).toISOString()],
   );
   const installments = await client.query<{
     id: string; title: string; plannedAmount: string; paidAmount: string | null; date: Date; status: string;
@@ -147,7 +151,10 @@ export async function getAccountStatement(client: DbClient, accountId: string, p
     [accountId, dueDate.toISOString(), new Date(dueDate.getTime() + dayMs).toISOString()],
   );
   const items = [
-    ...purchases.rows.map((item) => ({ id: item.id, kind: "PURCHASE" as const, title: item.title, amount: item.amount, date: item.date.toISOString(), status: "POSTED" as const })),
+    ...purchases.rows.map((item) => ({
+      id: item.id, kind: (item.installmentGroupId ? "INSTALLMENT" : "PURCHASE") as "PURCHASE" | "INSTALLMENT",
+      title: item.title, amount: item.amount, date: item.date.toISOString(), status: "POSTED" as const,
+    })),
     // A realized installment can have been paid for less than its planned
     // share (a partial payment); `amount` always reflects what actually
     // happened, with `plannedAmount` included only when that differs, so the

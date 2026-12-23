@@ -50,6 +50,11 @@ export type CreateTransactionRequest = TransactionMutation;
 export interface ReverseTransactionRequest {
   clientOperationId: UUID;
   reason: string;
+  /**
+   * "ALL_INSTALLMENTS" also reverses every other still-posted installment of the
+   * same installment purchase, atomically. Defaults to "SINGLE" (this record only).
+   */
+  scope?: "SINGLE" | "ALL_INSTALLMENTS";
 }
 
 export interface CorrectTransactionRequest {
@@ -83,6 +88,12 @@ export interface TransactionListItemDTO {
   balanceDelta: MoneyString;
   /** Server-authored running balance for the selected account scope. */
   runningBalance: MoneyString;
+  /** Set on each expense record of an installment purchase; shared by all of that purchase's installments. */
+  installmentGroupId?: UUID | null;
+  /** 1-based position of this record within its installment purchase. */
+  installmentNo?: number | null;
+  /** How many installments the purchase was split into. */
+  installmentCount?: number | null;
 }
 
 /**
@@ -134,6 +145,9 @@ export interface TransactionMutationResultDTO {
   clientOperationId?: UUID;
   createdAt?: ISODateTimeString;
   amount?: MoneyString;
+  installmentGroupId?: UUID | null;
+  installmentNo?: number | null;
+  installmentCount?: number | null;
 }
 
 export type CreateTransactionResponse = TransactionMutationResultDTO;

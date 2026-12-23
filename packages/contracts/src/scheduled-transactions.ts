@@ -151,15 +151,17 @@ export type RealizeScheduledTransactionResponse =
 export type DeleteScheduledTransactionResponse = DeletedEntityResponse;
 
 /**
- * Posts the full purchase against the card today, then plans one scheduled
- * TRANSFER per installment from `fundingAccountId` to the card, dated to the
- * card's own statement cycle (its `statementDay`/`paymentDueOffsetDays` on
- * AccountDTO - both must be set). `installmentCount` of 2-36.
+ * Splits a card purchase into `installmentCount` (2-36) EXPENSE records on the
+ * card, all posted now so the card's debt and limit reflect the whole purchase
+ * immediately. Installment 1 carries `transactionDate`; each later one is dated
+ * into the card's following statement periods (its `statementDay` on AccountDTO
+ * must be set), so the statement and the monthly reports see each share in the
+ * month it is billed. Shares are rounded to the kuruş, the leftover on the last.
+ * Nothing is scheduled: the card is paid by its statement, not per installment.
  */
 export interface CreateInstallmentExpenseRequest {
   bookId: UUID;
   accountId: UUID;
-  fundingAccountId: UUID;
   categoryId: UUID;
   costCenterId?: UUID | null;
   title: string;
@@ -171,8 +173,10 @@ export interface CreateInstallmentExpenseRequest {
 }
 
 export interface CreateInstallmentExpenseResponse {
-  transaction: TransactionMutationResultDTO;
-  scheduledTransactions: ScheduledTransactionDTO[];
+  /** Shared by every installment record; equals the request's clientOperationId. */
+  installmentGroupId: UUID;
+  /** One posted EXPENSE per installment, in installment order. */
+  transactions: TransactionMutationResultDTO[];
 }
 
 export type RecurringFrequency = "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY" | "CUSTOM";

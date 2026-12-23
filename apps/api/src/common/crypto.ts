@@ -14,6 +14,19 @@ function base64UrlToBytes(value: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+/**
+ * Deterministic, v5-shaped UUID derived from a base id and a label. Lets one
+ * client operation id fan out into several distinct but stable ones (e.g. the
+ * N expense records of an installment purchase), so a retried request resolves
+ * to the same ids instead of posting a second copy.
+ */
+export async function deriveUuid(base: string, label: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(`${base}:${label}`)));
+  const hex = Array.from(digest.slice(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const variant = ((parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
 export async function sha256(value: string): Promise<string> {
   return bytesToBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value))));
 }

@@ -340,7 +340,7 @@ export function AccountDialog({
                 label: option.name,
               }))}
             />
-            <small>Kredi kartıysa, taksitli harcama girerken ödeme hesabı olarak otomatik seçili gelir.</small>
+            <small>Kredi kartıysa, ekstrenin hangi hesaptan ödendiğini hatırlatmak için tutulur; işlemleri etkilemez.</small>
           </label>
         </div>
 

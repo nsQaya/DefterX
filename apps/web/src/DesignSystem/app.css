@@ -101,6 +101,10 @@ select { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .date-filter { display: grid; gap: 4px; }
 .date-filter span { color: var(--muted); font-size: 9px; font-weight: 700; text-transform: uppercase; }
 .date-filter input { min-width: 145px; }
+.future-toggle { min-height: 42px; display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11px; font-weight: 700; white-space: nowrap; cursor: pointer; }
+.future-toggle input { width: 15px; height: 15px; min-height: 15px; padding: 0; accent-color: var(--forest-700); }
+.confirm-option { margin-top: 12px; display: flex; align-items: center; gap: 8px; color: var(--ink); font-weight: 700; cursor: pointer; }
+.confirm-option input { width: 16px; height: 16px; min-height: 16px; padding: 0; flex: none; accent-color: var(--forest-700); }
 .compact-button { min-height: 42px; }
 .expanded .table-row { min-height: 62px; }
 .transaction-panel { overflow-x: auto; }

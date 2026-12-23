@@ -6,7 +6,7 @@ import { assertAccountAccess, hasAccountLevel, resolveAccountAccess } from "../.
 import { AppError } from "../../common/errors";
 import type { DbClient } from "../../infrastructure/database";
 import { correctionSchema, reversalSchema, transactionMutationSchema } from "./transaction.schemas";
-import { correctTransaction, createTransaction, reverseTransaction } from "./transaction.service";
+import { correctTransaction, createTransaction, reverseTransaction, siblingInstallmentIds } from "./transaction.service";
 import { createInstallmentExpenseSchema } from "../scheduled-transactions/scheduled.schemas";
 import { createInstallmentExpense } from "../scheduled-transactions/scheduled.service";
 
@@ -64,6 +64,8 @@ transactionRoutes.get("/",async (c) => {
             category.name AS "categoryName",t.cost_center_id AS "costCenterId",
             cost_center.name AS "costCenterName",t.contact_id AS "contactId",t.version,
             ledger.delta::text AS "balanceDelta",ledger.running_balance::text AS "runningBalance",
+            t.installment_group_id AS "installmentGroupId",t.installment_no AS "installmentNo",
+            t.installment_count AS "installmentCount",
             COALESCE((SELECT e.amount::text FROM transaction_entries e
               WHERE e.transaction_id=t.id AND e.account_id=t.account_id LIMIT 1),
               (SELECT e.amount::text FROM transaction_entries e WHERE e.transaction_id=t.id LIMIT 1)) AS amount
@@ -132,8 +134,14 @@ transactionRoutes.post("/:transactionId/reverse",async (c) => {
   const userId = c.get("user").id;
   const bookId = c.req.query("bookId") ?? "";
   await assertReversalAccess(pool,bookId,userId,c.req.param("transactionId"));
+  if (input.scope === "ALL_INSTALLMENTS") {
+    // The other installments need the same access the picked one does.
+    for (const siblingId of await siblingInstallmentIds(pool,bookId,c.req.param("transactionId"))) {
+      await assertReversalAccess(pool,bookId,userId,siblingId);
+    }
+  }
   if (!c.req.header("Idempotency-Key")) throw new AppError(422,"IDEMPOTENCY_KEY_REQUIRED","Idempotency-Key header is required");
-  return c.json(await reverseTransaction(pool,userId,bookId,c.req.param("transactionId"),input.clientOperationId,input.reason),201);
+  return c.json(await reverseTransaction(pool,userId,bookId,c.req.param("transactionId"),input.clientOperationId,input.reason,input.scope),201);
 });
 
 transactionRoutes.post("/:transactionId/correct",async (c) => {

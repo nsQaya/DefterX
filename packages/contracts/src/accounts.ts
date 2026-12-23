@@ -92,7 +92,7 @@ export interface AccountDTO {
   statementDay?: number | null;
   /** Days from the statement day to the payment due date; null/absent unless statementDay is set. */
   paymentDueOffsetDays?: number | null;
-  /** The account that installment payments default to (e.g. a card's checking account); user-settable, never required. */
+  /** The account this card's statement is normally paid from (e.g. its checking account). Informational only; user-settable, never required. */
   defaultFundingAccountId?: UUID | null;
   isArchived: boolean;
   sortOrder: number;
@@ -160,14 +160,18 @@ export type DeleteAccountResponse = DeletedEntityResponse | ArchivedAccountRespo
 
 export interface AccountStatementItemDTO {
   id: UUID;
-  /** PURCHASE: a one-shot EXPENSE already posted. INSTALLMENT: a scheduled share of an installment plan due this period. */
+  /**
+   * PURCHASE: a one-shot EXPENSE already posted. INSTALLMENT: one installment of an
+   * installment purchase - a posted EXPENSE dated into this period, or (older plans
+   * only) a scheduled share of a plan due this period.
+   */
   kind: "PURCHASE" | "INSTALLMENT";
   title: string;
-  /** What actually happened: the posted amount for a PURCHASE, or (for an INSTALLMENT) the amount it was realized for once COMPLETED, otherwise its planned share. */
+  /** What actually happened: the posted amount, or (for an older scheduled INSTALLMENT plan) the amount it was realized for once COMPLETED, otherwise its planned share. */
   amount: MoneyString;
-  /** INSTALLMENT only, present only when a partial payment made `amount` differ from the plan's original share. */
+  /** Older scheduled INSTALLMENT plans only, present only when a partial payment made `amount` differ from the plan's original share. */
   plannedAmount?: MoneyString;
-  /** transactionDate for a PURCHASE, scheduledAt (the due date) for an INSTALLMENT. */
+  /** transactionDate for a posted record, scheduledAt (the due date) for an older scheduled INSTALLMENT plan. */
   date: ISODateTimeString;
   status: "POSTED" | "PENDING" | "OVERDUE" | "COMPLETED";
 }

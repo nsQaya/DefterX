@@ -21,10 +21,17 @@ export function TransactionsRoute({ onEdit }: { onEdit: (transaction: Transactio
       transactions={snapshot.transactions}
       onNotify={showToast}
       onEdit={onEdit}
-      onDelete={async (transaction) => {
+      onDelete={async (transaction, options) => {
+        const allInstallments = options?.allInstallments === true;
         await mutate(
-          () => service.deleteTransaction(transaction.id),
-          "İşlem silindi ve ters kayıt oluşturuldu.",
+          () => service.deleteTransaction(
+            transaction.id,
+            allInstallments ? "Web arayüzünden tüm taksitler silindi" : undefined,
+            allInstallments ? "ALL_INSTALLMENTS" : "SINGLE",
+          ),
+          allInstallments
+            ? "Alışverişin tüm taksitleri silindi ve ters kayıtlar oluşturuldu."
+            : "İşlem silindi ve ters kayıt oluşturuldu.",
         );
       }}
       onLedgerFilterChange={(filter) => service.loadTransactions(filter).then(() => undefined)}

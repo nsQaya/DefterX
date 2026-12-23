@@ -283,7 +283,8 @@ describe("TransactionDialog", () => {
     expect(screen.getByLabelText("Taksit sayısı")).toBeDisabled();
     await chooseComboboxOption(user, "Hesap", cardAccount.name);
     expect(screen.getByLabelText("Taksit sayısı")).toBeEnabled();
-    expect(screen.getByLabelText("Taksitlerin ödeneceği hesap")).toBeDisabled();
+    // Taksitler artık bir ödeme hesabı istemez: kart ekstresiyle ödenir.
+    expect(screen.queryByLabelText("Taksitlerin ödeneceği hesap")).not.toBeInTheDocument();
   });
 
   it("düzenleme modunda kart hesabı seçili olsa bile taksit alanını hiç açmaz", () => {
@@ -301,7 +302,7 @@ describe("TransactionDialog", () => {
     expect(screen.getByLabelText("Taksit sayısı")).toBeDisabled();
   });
 
-  it("taksit sayısı 2 ve üzerine çıkınca ödeme hesabını açar ve taksit bilgisiyle kaydeder", async () => {
+  it("taksit sayısı 2 ve üzerine çıkınca bilgi notunu gösterir ve ödeme hesabı sormadan taksit bilgisiyle kaydeder", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn().mockResolvedValue(undefined);
 
@@ -322,11 +323,11 @@ describe("TransactionDialog", () => {
     await chooseComboboxOption(user, "Hesap", cardAccount.name);
     await chooseComboboxOption(user, "Kategori", category.name);
 
+    expect(screen.getByText(/her taksit ait olduğu ekstre döneminin tarihiyle/i)).not.toBeVisible();
     const installmentCount = screen.getByLabelText("Taksit sayısı");
     await user.clear(installmentCount);
     await user.type(installmentCount, "3");
-    expect(screen.getByLabelText("Taksitlerin ödeneceği hesap")).toBeEnabled();
-    await chooseComboboxOption(user, "Taksitlerin ödeneceği hesap", account.name);
+    expect(screen.getByText(/her taksit ait olduğu ekstre döneminin tarihiyle/i)).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "Kaydet" }));
 
@@ -336,21 +337,20 @@ describe("TransactionDialog", () => {
           accountId: cardAccount.id,
           categoryId: category.id,
           installmentCount: 3,
-          fundingAccountId: account.id,
         }),
         null,
       );
     });
+    expect(onSave.mock.calls[0]![0]).not.toHaveProperty("fundingAccountId");
   });
 
-  it("kartın tanımlı ödeme hesabını taksit alanına otomatik doldurur", async () => {
+  it("taksit sayısı 1 iken tek çekim olarak kaydeder", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn().mockResolvedValue(undefined);
-    const cardWithDefault = { ...cardAccount, defaultFundingAccountId: account.id } satisfies AccountView;
 
     render(
       <TransactionDialog
-        accounts={[account, cardWithDefault]}
+        accounts={[account, cardAccount]}
         categories={[category]}
         costCenters={[]}
         onClose={vi.fn()}
@@ -360,27 +360,17 @@ describe("TransactionDialog", () => {
       />,
     );
 
-    await user.type(screen.getByLabelText(/Tutar/), "1200");
-    await user.type(screen.getByLabelText("Açıklama"), "Televizyon");
-    await chooseComboboxOption(user, "Hesap", cardWithDefault.name);
+    await user.type(screen.getByLabelText(/Tutar/), "300");
+    await user.type(screen.getByLabelText("Açıklama"), "Market");
+    await chooseComboboxOption(user, "Hesap", cardAccount.name);
     await chooseComboboxOption(user, "Kategori", category.name);
-
-    const installmentCount = screen.getByLabelText("Taksit sayısı");
-    await user.clear(installmentCount);
-    await user.type(installmentCount, "3");
-    expect(screen.getByLabelText("Taksitlerin ödeneceği hesap")).toHaveValue(account.name);
-
     await user.click(screen.getByRole("button", { name: "Kaydet" }));
 
-    await waitFor(() => {
-      expect(onSave).toHaveBeenCalledWith(
-        expect.objectContaining({ installmentCount: 3, fundingAccountId: account.id }),
-        null,
-      );
-    });
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0]![0]).not.toHaveProperty("installmentCount");
   });
 
-  it("ödeme hesabı boşken taksitli kaydı reddeder", async () => {
+  it("taksit sayısı 36'yı aşarsa kaydetmez", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn().mockResolvedValue(undefined);
 
@@ -402,11 +392,10 @@ describe("TransactionDialog", () => {
     await chooseComboboxOption(user, "Kategori", category.name);
     const installmentCount = screen.getByLabelText("Taksit sayısı");
     await user.clear(installmentCount);
-    await user.type(installmentCount, "3");
-
+    await user.type(installmentCount, "40");
     await user.click(screen.getByRole("button", { name: "Kaydet" }));
 
     expect(onSave).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert")).toHaveTextContent("Taksitlerin ödeneceği hesabı seçin.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Taksit sayısı 2-36 arasında olmalı.");
   });
 });

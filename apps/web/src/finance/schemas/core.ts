@@ -222,6 +222,9 @@ export const transactionListItemSchema = z.object({
   amount: decimalStringSchema,
   balanceDelta: decimalStringSchema,
   runningBalance: decimalStringSchema,
+  installmentGroupId: uuidSchema.nullable().optional(),
+  installmentNo: z.number().int().nullable().optional(),
+  installmentCount: z.number().int().nullable().optional(),
 });
 
 export const transactionListSchema = z.object({
@@ -250,6 +253,9 @@ export const transactionMutationResultSchema = z.object({
   clientOperationId: uuidSchema.optional(),
   createdAt: isoDateTimeSchema.optional(),
   amount: decimalStringSchema.optional(),
+  installmentGroupId: uuidSchema.nullable().optional(),
+  installmentNo: z.number().int().nullable().optional(),
+  installmentCount: z.number().int().nullable().optional(),
 });
 
 export const correctTransactionResponseSchema = z.object({
@@ -343,8 +349,8 @@ export const realizeScheduledTransactionResponseSchema = z.union([
 ]);
 
 export const createInstallmentExpenseResponseSchema = z.object({
-  transaction: transactionMutationResultSchema,
-  scheduledTransactions: z.array(scheduledTransactionSchema),
+  installmentGroupId: uuidSchema,
+  transactions: z.array(transactionMutationResultSchema),
 });
 
 export const deleteScheduledTransactionResponseSchema = deletedEntitySchema;

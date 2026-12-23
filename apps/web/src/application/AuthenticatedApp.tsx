@@ -34,13 +34,12 @@ export function AuthenticatedApp() {
   const saveTransaction = async (draft: TransactionDraft, transaction: TransactionView | null) => {
     if (transaction) {
       await mutate(() => service.correctTransaction(transaction.id, draft), "İşlem düzeltildi.");
-    } else if (draft.installmentCount && draft.installmentCount >= 2 && draft.fundingAccountId) {
-      const { installmentCount, fundingAccountId, categoryId, costCenterId, accountId, title, amount, transactionDate } = draft;
+    } else if (draft.installmentCount && draft.installmentCount >= 2) {
+      const { installmentCount, categoryId, costCenterId, accountId, title, amount, transactionDate } = draft;
       if (!categoryId) throw new Error("Taksitli harcama için kategori gerekli.");
       await mutate(
         () => service.createInstallmentExpense({
           accountId,
-          fundingAccountId,
           categoryId,
           ...(costCenterId ? { costCenterId } : {}),
           title,
@@ -48,7 +47,7 @@ export function AuthenticatedApp() {
           transactionDate,
           installmentCount,
         }),
-        "Taksitli harcama kaydedildi.",
+        `${installmentCount} taksit, ait olduğu ekstre dönemlerine işlendi.`,
       );
     } else {
       await mutate(() => service.createTransaction(draft), "İşlem kaydedildi.");

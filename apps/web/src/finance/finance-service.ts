@@ -821,13 +821,14 @@ export class FinanceService {
   deleteTransaction(
     id: UUID,
     reason = "Web arayüzünden silindi",
+    scope: "SINGLE" | "ALL_INSTALLMENTS" = "SINGLE",
   ): Promise<ReverseTransactionResponse> {
     return this.#api.request(
       `/api/v1/transactions/${id}/reverse?${buildQuery({ bookId: this.bookId() })}`,
       {
         method: "POST",
         idempotencyKey: this.#randomUUID(),
-        body: { reason, clientOperationId: this.#randomUUID() },
+        body: { reason, clientOperationId: this.#randomUUID(), ...(scope === "SINGLE" ? {} : { scope }) },
         schema: transactionMutationResultSchema,
       },
     );

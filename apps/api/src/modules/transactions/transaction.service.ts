@@ -1,4 +1,4 @@
-import { sha256 } from "../../common/crypto";
+import { deriveUuid, sha256 } from "../../common/crypto";
 import { AppError } from "../../common/errors";
 import { inTransaction, type DbClient } from "../../infrastructure/database";
 import { assertBalancedEntries, mapTransactionToEntries } from "../ledger/ledger-mapper";
@@ -6,10 +6,10 @@ import {
   relinkScheduledAfterTransactionCorrection,
   reopenScheduledAfterTransactionReversal,
 } from "../scheduled-transactions/scheduled-reversal.service";
-import { assertAccountPostingLimits, insertPostedTransaction, resolveLedgerAccounts } from "./transaction.repository";
+import { assertAccountPostingLimits, insertPostedTransaction, resolveLedgerAccounts, type InstallmentLink } from "./transaction.repository";
 import type { TransactionMutationInput } from "./transaction.schemas";
 
-export async function createTransactionWithClient(client: DbClient, userId: string, input: TransactionMutationInput, options:{allowInactiveCostCenter?:boolean}={}) {
+export async function createTransactionWithClient(client: DbClient, userId: string, input: TransactionMutationInput, options:{allowInactiveCostCenter?:boolean;installment?:InstallmentLink}={}) {
   const duplicate = await client.query(
     `SELECT id,book_id AS "bookId",transaction_no::text AS "transactionNo",
             transaction_type AS type,account_id AS "accountId",target_account_id AS "targetAccountId",
@@ -23,7 +23,7 @@ export async function createTransactionWithClient(client: DbClient, userId: stri
   const resolved = await resolveLedgerAccounts(client,input,options);
   const entries = mapTransactionToEntries({...input,...resolved});
   assertBalancedEntries(entries);
-  return insertPostedTransaction(client,userId,input,entries);
+  return insertPostedTransaction(client,userId,input,entries,options.installment);
 }
 
 export async function createTransaction(pool: DbClient, userId: string, input: TransactionMutationInput, idempotencyKey?: string) {
@@ -158,8 +158,43 @@ export async function reverseWithClient(
   return reversalPayload;
 }
 
-export async function reverseTransaction(pool: DbClient, userId: string, bookId: string, transactionId: string, clientOperationId: string, reason: string) {
-  return inTransaction(pool,(client) => reverseWithClient(client,userId,bookId,transactionId,clientOperationId,reason));
+/** Ids of the still-posted installments that belong to the same purchase as `transactionId` (itself excluded). */
+export async function siblingInstallmentIds(client: DbClient, bookId: string, transactionId: string) {
+  const result = await client.query<{ id: string }>(
+    `SELECT sibling.id FROM transactions picked
+     JOIN transactions sibling ON sibling.installment_group_id=picked.installment_group_id AND sibling.book_id=picked.book_id
+     WHERE picked.id=$1 AND picked.book_id=$2 AND picked.deleted_at IS NULL
+       AND sibling.id<>picked.id AND sibling.deleted_at IS NULL AND sibling.status='POSTED'
+     ORDER BY sibling.installment_no`,
+    [transactionId,bookId],
+  );
+  return result.rows.map((row) => row.id);
+}
+
+/**
+ * `scope: "ALL_INSTALLMENTS"` also reverses every other still-posted installment
+ * of the same purchase, all in this one database transaction, so a cancelled
+ * installment purchase never leaves some of its installments behind. The
+ * returned reversal is always the one for `transactionId` itself.
+ */
+export async function reverseTransaction(
+  pool: DbClient,
+  userId: string,
+  bookId: string,
+  transactionId: string,
+  clientOperationId: string,
+  reason: string,
+  scope: "SINGLE" | "ALL_INSTALLMENTS" = "SINGLE",
+) {
+  return inTransaction(pool,async (client) => {
+    const reversal = await reverseWithClient(client,userId,bookId,transactionId,clientOperationId,reason);
+    if (scope === "ALL_INSTALLMENTS") {
+      for (const siblingId of await siblingInstallmentIds(client,bookId,transactionId)) {
+        await reverseWithClient(client,userId,bookId,siblingId,await deriveUuid(clientOperationId,siblingId),reason);
+      }
+    }
+    return reversal;
+  });
 }
 
 export async function correctTransaction(
@@ -173,16 +208,30 @@ export async function correctTransaction(
 ) {
   if (replacement.bookId !== bookId) throw new AppError(422,"BOOK_MISMATCH","Replacement must belong to the same book");
   return inTransaction(pool,async (client) => {
-    const original = await client.query<{ cost_center_id: string | null }>(
-      `SELECT cost_center_id FROM transactions WHERE id=$1 AND book_id=$2 AND deleted_at IS NULL`,
+    const original = await client.query<{
+      cost_center_id: string | null;
+      installment_group_id: string | null;
+      installment_no: number | null;
+      installment_count: number | null;
+    }>(
+      `SELECT cost_center_id,installment_group_id,installment_no,installment_count
+       FROM transactions WHERE id=$1 AND book_id=$2 AND deleted_at IS NULL`,
       [transactionId,bookId],
     );
+    const originalRow = original.rows[0];
+    // A corrected installment stays part of its purchase (so "delete all
+    // installments" still finds it) as long as it remains a plain expense.
+    const installment: InstallmentLink | undefined =
+      originalRow?.installment_group_id && replacement.type === "EXPENSE"
+        ? { groupId: originalRow.installment_group_id, no: originalRow.installment_no!, count: originalRow.installment_count! }
+        : undefined;
     const reversal = await reverseWithClient(
       client,userId,bookId,transactionId,reversalClientOperationId,reason,false,
       "PRESERVE_FOR_CORRECTION",
     );
     const corrected = await createTransactionWithClient(client,userId,replacement,{
-      allowInactiveCostCenter:Boolean(replacement.costCenterId&&replacement.costCenterId===original.rows[0]?.cost_center_id),
+      allowInactiveCostCenter:Boolean(replacement.costCenterId&&replacement.costCenterId===originalRow?.cost_center_id),
+      ...(installment?{installment}:{}),
     });
     await relinkScheduledAfterTransactionCorrection(
       client,userId,bookId,transactionId,corrected.id,

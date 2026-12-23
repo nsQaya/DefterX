@@ -14,7 +14,11 @@ export type TransactionMutationInput=z.infer<typeof transactionMutationSchema> &
    */
   baseAmount?:string;
 };
-export const reversalSchema=z.object({clientOperationId:uuid,reason:z.string().trim().min(1).max(500)});
+export const reversalSchema=z.object({
+  clientOperationId:uuid,reason:z.string().trim().min(1).max(500),
+  /** ALL_INSTALLMENTS reverses every still-posted installment of the same purchase, not just this one. */
+  scope:z.enum(["SINGLE","ALL_INSTALLMENTS"]).default("SINGLE"),
+});
 export const correctionSchema=z.object({
   reversalClientOperationId:uuid,
   reason:z.string().trim().min(1).max(500),

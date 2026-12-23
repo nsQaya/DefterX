@@ -1,11 +1,11 @@
 import { Money } from "@defterx/shared";
-import { sha256 } from "../../common/crypto";
+import { deriveUuid, sha256 } from "../../common/crypto";
 import { AppError } from "../../common/errors";
 import { inTransaction, type DbClient } from "../../infrastructure/database";
 import type { CreateInstallmentExpenseInput, CreateScheduledInput, UpdateScheduledInput } from "./scheduled.schemas";
 import { createTransactionWithClient } from "../transactions/transaction.service";
 import { advanceRecurrence, type Frequency } from "../recurring-transactions/recurrence";
-import { computeInstallmentDueDates } from "./installment-schedule";
+import { computeInstallmentPostingDates } from "./installment-schedule";
 
 const projection = `id,book_id AS "bookId",account_id AS "accountId",target_account_id AS "targetAccountId",
   transaction_type AS "transactionType",category_id AS "categoryId",
@@ -71,74 +71,61 @@ export async function createScheduled(client: DbClient, userId: string, input: C
 }
 
 /**
- * Posts the full purchase against the card today (so its limit/debt reflects
- * reality immediately and the expense lands in its category now), then plans
- * one scheduled TRANSFER per installment - from the funding account to the
- * card - dated to that card's real statement cycle. Each plan pays down the
- * card's debt only when realized later; nothing about the purchase's own
- * accrual is duplicated by them. Assumes `client` already has an open
- * transaction (see `createInstallmentExpense` for the idempotency-checked entry point).
+ * Splits a card purchase into one EXPENSE record per installment, all posted
+ * on the card right now. Installment 1 carries the purchase date; each later
+ * one is dated into the card's following statement periods, so the card's debt
+ * and limit reflect the whole purchase immediately while the statement, the
+ * category/cost reports and the liquidity forecast see each share in the month
+ * it is billed. No scheduled payments are created: the card is paid by its
+ * statement, not installment by installment. The records share an
+ * `installment_group_id` (the request's own `clientOperationId`) so they can be
+ * recognised, corrected and cancelled together. Assumes `client` already has an
+ * open transaction (see `createInstallmentExpense` for the idempotency-checked
+ * entry point).
  */
 async function createInstallmentExpenseWithClient(client: DbClient, userId: string, input: CreateInstallmentExpenseInput) {
-  const card = await client.query<{ currency_code: string; statement_day: number | null; payment_due_offset_days: number | null }>(
-    `SELECT currency_code,statement_day,payment_due_offset_days FROM accounts
+  const card = await client.query<{ currency_code: string; statement_day: number | null }>(
+    `SELECT currency_code,statement_day FROM accounts
      WHERE id=$1 AND book_id=$2 AND deleted_at IS NULL AND is_archived=false`,
     [input.accountId, input.bookId],
   );
   const cardAccount = card.rows[0];
   if (!cardAccount) throw new AppError(422, "ACCOUNT_UNAVAILABLE", "Account is unavailable or belongs to another book");
-  if (cardAccount.statement_day == null || cardAccount.payment_due_offset_days == null) {
+  if (cardAccount.statement_day == null) {
     throw new AppError(422, "STATEMENT_CYCLE_NOT_CONFIGURED", "This account has no statement day configured for installments");
   }
-  const funding = await client.query<{ currency_code: string }>(
-    `SELECT currency_code FROM accounts WHERE id=$1 AND book_id=$2 AND deleted_at IS NULL AND is_archived=false`,
-    [input.fundingAccountId, input.bookId],
-  );
-  const fundingAccount = funding.rows[0];
-  if (!fundingAccount) throw new AppError(422, "ACCOUNT_UNAVAILABLE", "Funding account is unavailable or belongs to another book");
-  if (fundingAccount.currency_code !== input.currencyCode || cardAccount.currency_code !== input.currencyCode) {
-    throw new AppError(422, "CURRENCY_MISMATCH", "Installment accounts must share the transaction currency");
+  if (cardAccount.currency_code !== input.currencyCode) {
+    throw new AppError(422, "CURRENCY_MISMATCH", "Installment account must share the transaction currency");
   }
 
-  const posted = await createTransactionWithClient(client, userId, {
-    bookId: input.bookId,
-    type: "EXPENSE",
-    title: input.title,
-    amount: input.amount,
-    currencyCode: input.currencyCode,
-    accountId: input.accountId,
-    categoryId: input.categoryId,
-    ...(input.costCenterId ? { costCenterId: input.costCenterId } : {}),
-    transactionDate: input.transactionDate,
-    clientOperationId: input.clientOperationId,
-    description: `${input.installmentCount} taksit halinde kart harcaması`,
-  });
-
-  const shares = Money.parse(input.amount).divideEvenly(input.installmentCount);
-  const dueDates = computeInstallmentDueDates(
+  const shares = Money.parse(input.amount).divideEvenlyToUnit(input.installmentCount);
+  const dates = computeInstallmentPostingDates(
     new Date(input.transactionDate),
     cardAccount.statement_day,
-    cardAccount.payment_due_offset_days,
     input.installmentCount,
   );
+  const groupId = input.clientOperationId;
 
-  const scheduledTransactions = [];
+  const transactions = [];
   for (let index = 0; index < input.installmentCount; index += 1) {
-    const result = await client.query(
-      `INSERT INTO scheduled_transactions(
-         book_id,account_id,target_account_id,transaction_type,title,amount,currency_code,scheduled_at,origin_transaction_id
-       ) VALUES($1,$2,$3,'TRANSFER',$4,$5,$6,$7,$8) RETURNING ${projection}`,
-      [
-        input.bookId, input.fundingAccountId, input.accountId,
-        `${input.title} (taksit ${index + 1}/${input.installmentCount})`,
-        shares[index]!.toString(), input.currencyCode, dueDates[index]!.toISOString(), posted.id,
-      ],
-    );
-    scheduledTransactions.push(result.rows[0]);
-    await audit(client, input.bookId, userId, result.rows[0].id, "CREATE", result.rows[0]);
+    transactions.push(await createTransactionWithClient(client, userId, {
+      bookId: input.bookId,
+      type: "EXPENSE",
+      title: `${input.title} (taksit ${index + 1}/${input.installmentCount})`,
+      amount: shares[index]!.toString(),
+      currencyCode: input.currencyCode,
+      accountId: input.accountId,
+      categoryId: input.categoryId,
+      ...(input.costCenterId ? { costCenterId: input.costCenterId } : {}),
+      transactionDate: dates[index]!.toISOString(),
+      // The first installment keeps the request's own id so a bare retry (no
+      // Idempotency-Key) hits the duplicate check; the rest derive from it.
+      clientOperationId: index === 0 ? input.clientOperationId : await deriveUuid(input.clientOperationId, `installment-${index + 1}`),
+      description: `${input.installmentCount} taksitli kart harcaması`,
+    }, { installment: { groupId, no: index + 1, count: input.installmentCount } }));
   }
 
-  return { transaction: posted, scheduledTransactions };
+  return { installmentGroupId: groupId, transactions };
 }
 
 type InstallmentExpenseResult = Awaited<ReturnType<typeof createInstallmentExpenseWithClient>>;

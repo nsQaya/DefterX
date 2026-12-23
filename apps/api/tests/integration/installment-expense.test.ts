@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
-import { createInstallmentExpense, realizeScheduled } from "../../src/modules/scheduled-transactions/scheduled.service";
+import { createInstallmentExpense } from "../../src/modules/scheduled-transactions/scheduled.service";
 import { getAccountStatement } from "../../src/modules/accounts/account.service";
-import { createTransaction } from "../../src/modules/transactions/transaction.service";
+import { correctTransaction, createTransaction, reverseTransaction } from "../../src/modules/transactions/transaction.service";
 
 const connectionString = process.env.TEST_DATABASE_URL;
 const suite = describe.skipIf(!connectionString);
@@ -31,6 +31,19 @@ async function cardBalance(): Promise<number> {
   );
   return Number(result.rows[0]!.balance);
 }
+
+async function installmentRows(groupId: string) {
+  const result = await pool.query<{ id: string; status: string; installment_no: number; installment_count: number; amount: string; day: string }>(
+    `SELECT t.id,t.status,t.installment_no,t.installment_count,
+            (SELECT e.amount::text FROM transaction_entries e WHERE e.transaction_id=t.id AND e.account_id=t.account_id) AS amount,
+            to_char(t.transaction_date AT TIME ZONE 'UTC','YYYY-MM-DD') AS day
+     FROM transactions t WHERE t.installment_group_id=$1 ORDER BY t.installment_no`,
+    [groupId],
+  );
+  return result.rows;
+}
+
+const dayOf = (value: string) => new Date(value).toISOString().slice(0, 10);
 
 suite("PostgreSQL installment-expense integration", () => {
   beforeAll(async () => {
@@ -132,7 +145,7 @@ suite("PostgreSQL installment-expense integration", () => {
   it("rejects an account with no statement cycle configured", async () => {
     await expect(
       createInstallmentExpense(pool, ownerId, {
-        bookId, accountId: bankAccountId, fundingAccountId: cardAccountId, categoryId,
+        bookId, accountId: bankAccountId, categoryId,
         title: "Taksit denemesi", amount: "100", currencyCode: "TRY",
         transactionDate: "2026-03-05T12:00:00.000Z", installmentCount: 2,
         clientOperationId: crypto.randomUUID(),
@@ -140,117 +153,194 @@ suite("PostgreSQL installment-expense integration", () => {
     ).rejects.toMatchObject({ code: "STATEMENT_CYCLE_NOT_CONFIGURED" });
   });
 
-  it("posts the full purchase today and schedules each installment on the card's statement cycle", async () => {
+  it("posts every installment as its own expense on the card right now, dated into the following statement periods", async () => {
     const before = await cardBalance();
     const result = await createInstallmentExpense(pool, ownerId, {
-      bookId, accountId: cardAccountId, fundingAccountId: bankAccountId, categoryId,
+      bookId, accountId: cardAccountId, categoryId,
       title: "Televizyon", amount: "1000", currencyCode: "TRY",
       transactionDate: "2026-03-05T12:00:00.000Z", installmentCount: 3,
       clientOperationId: crypto.randomUUID(),
     });
 
-    expect(result.transaction.type).toBe("EXPENSE");
-    expect(Number(result.transaction.amount)).toBe(1000);
-    // The full purchase hits the card's debt immediately, regardless of installments.
-    expect(await cardBalance()).toBe(before + 1000);
+    expect(result.transactions).toHaveLength(3);
+    for (const transaction of result.transactions as any[]) expect(transaction.type).toBe("EXPENSE");
+    expect(result.transactions.map((item: any) => item.title)).toEqual([
+      "Televizyon (taksit 1/3)", "Televizyon (taksit 2/3)", "Televizyon (taksit 3/3)",
+    ]);
+    // Kuruş-rounded shares; the leftover lands on the last one and they sum back exactly.
+    expect(result.transactions.map((item: any) => item.amount)).toEqual(["333.33", "333.33", "333.34"]);
+    // Installment 1 is the purchase date, the rest repeat its day-of-month.
+    expect(result.transactions.map((item: any) => dayOf(item.transactionDate))).toEqual(["2026-03-05", "2026-04-05", "2026-05-05"]);
+    // The whole purchase is on the card's debt (and so its limit) immediately.
+    expect(await cardBalance()).toBeCloseTo(before + 1000, 6);
 
-    expect(result.scheduledTransactions).toHaveLength(3);
-    const amounts = result.scheduledTransactions.map((item: any) => Number(item.amount));
-    expect(amounts.reduce((sum, value) => sum + value, 0)).toBeCloseTo(1000, 6);
-    const dueDates = result.scheduledTransactions.map((item: any) => new Date(item.scheduledAt).toISOString().slice(0, 10));
-    // Purchased on the 5th, before the 10th statement day: first installment closes this month.
-    expect(dueDates).toEqual(["2026-03-20", "2026-04-20", "2026-05-20"]);
-    for (const plan of result.scheduledTransactions as any[]) {
-      expect(plan.transactionType).toBe("TRANSFER");
-      expect(plan.accountId).toBe(bankAccountId);
-      expect(plan.targetAccountId).toBe(cardAccountId);
-      expect(plan.status).toBe("PENDING");
-    }
+    const rows = await installmentRows(result.installmentGroupId);
+    expect(rows.map((row) => [row.installment_no, row.installment_count, row.status])).toEqual([[1, 3, "POSTED"], [2, 3, "POSTED"], [3, 3, "POSTED"]]);
+    expect(new Set((result.transactions as any[]).map((item) => item.installmentGroupId))).toEqual(new Set([result.installmentGroupId]));
+
+    // Nothing is planned as a payment: the card is paid by its statement, not per installment.
+    const planned = await pool.query(`SELECT count(*)::int AS count FROM scheduled_transactions WHERE book_id=$1`, [bookId]);
+    expect(planned.rows[0].count).toBe(0);
   });
 
-  it("realizing one installment pays down the card's debt from the funding account", async () => {
+  it("rejects a purchase that would exceed the card's limit without leaving any installment behind", async () => {
     const before = await cardBalance();
-    const result = await createInstallmentExpense(pool, ownerId, {
-      bookId, accountId: cardAccountId, fundingAccountId: bankAccountId, categoryId,
-      title: "Buzdolabı", amount: "900", currencyCode: "TRY",
-      transactionDate: "2026-04-01T12:00:00.000Z", installmentCount: 3,
-      clientOperationId: crypto.randomUUID(),
-    });
-    expect(await cardBalance()).toBe(before + 900);
+    await expect(
+      createInstallmentExpense(pool, ownerId, {
+        bookId, accountId: cardAccountId, categoryId,
+        title: "Limit aşan alışveriş", amount: "99000", currencyCode: "TRY",
+        transactionDate: "2026-03-05T12:00:00.000Z", installmentCount: 6,
+        clientOperationId: crypto.randomUUID(),
+      }),
+    ).rejects.toMatchObject({ code: "ACCOUNT_LIMIT_EXCEEDED" });
+    expect(await cardBalance()).toBe(before);
+    const leftovers = await pool.query(`SELECT count(*)::int AS count FROM transactions WHERE title LIKE 'Limit aşan alışveriş%'`);
+    expect(leftovers.rows[0].count).toBe(0);
+  });
 
-    const firstPlan = result.scheduledTransactions[0] as any;
-    await realizeScheduled(pool, ownerId, firstPlan.id, {
-      version: firstPlan.version,
+  it("does not post a second copy when the same request is retried", async () => {
+    const input = {
+      bookId, accountId: cardAccountId, categoryId,
+      title: "Tekrarlanan istek", amount: "200", currencyCode: "TRY",
+      transactionDate: "2029-06-05T12:00:00.000Z", installmentCount: 2,
       clientOperationId: crypto.randomUUID(),
-    });
-
-    // Paying the first installment reduces the card's debt by exactly that share.
-    expect(await cardBalance()).toBe(before + 900 - 300);
+    };
+    await createInstallmentExpense(pool, ownerId, input);
+    const afterFirst = await cardBalance();
+    await createInstallmentExpense(pool, ownerId, input);
+    expect(await cardBalance()).toBe(afterFirst);
+    const copies = await pool.query(`SELECT count(*)::int AS count FROM transactions WHERE title LIKE 'Tekrarlanan istek%'`);
+    expect(copies.rows[0].count).toBe(2);
   });
 
   it("rejects a statement request for an account with no statement cycle configured", async () => {
     await expect(getAccountStatement(pool, bankAccountId)).rejects.toMatchObject({ code: "STATEMENT_CYCLE_NOT_CONFIGURED" });
   });
 
-  it("separates a one-shot purchase from an installment plan's own origin posting in the same period", async () => {
-    // Dated well clear of the other tests' own installment due dates in this
-    // shared book (2026-03-20..2026-06-20), so the two scenarios can't collide.
+  it("shows each installment on the statement of the period it is billed in, next to one-shot purchases", async () => {
+    // Dated well clear of the other tests' installments in this shared book.
     await createTransaction(pool, ownerId, {
       bookId, type: "EXPENSE", accountId: cardAccountId, categoryId,
       title: "Tek çekim kahve makinesi", amount: "150", currencyCode: "TRY",
       transactionDate: "2026-09-05T12:00:00.000Z", clientOperationId: crypto.randomUUID(),
     });
     await createInstallmentExpense(pool, ownerId, {
-      bookId, accountId: cardAccountId, fundingAccountId: bankAccountId, categoryId,
+      bookId, accountId: cardAccountId, categoryId,
       title: "Laptop", amount: "300", currencyCode: "TRY",
       transactionDate: "2026-09-05T12:00:00.000Z", installmentCount: 3,
       clientOperationId: crypto.randomUUID(),
     });
 
-    // Statement closing 2026-09-10: the one-shot purchase (in the closing
-    // window) plus the installment's first share (due 2026-09-20), but never
-    // the installment's own 300 origin posting.
     const september: any = await getAccountStatement(pool, cardAccountId, "2026-09");
     expect(september.closingDate.slice(0, 10)).toBe("2026-09-10");
     expect(september.dueDate.slice(0, 10)).toBe("2026-09-20");
-    expect(september.items.find((item: any) => item.title === "Laptop")).toBeUndefined();
     const onePayment = september.items.find((item: any) => item.title === "Tek çekim kahve makinesi");
-    expect(onePayment?.kind).toBe("PURCHASE");
-    expect(Number(onePayment?.amount)).toBe(150);
-    const installmentShare = september.items.find((item: any) => item.title === "Laptop (taksit 1/3)");
-    expect(Number(installmentShare?.amount)).toBe(100);
-    expect(installmentShare?.status).toBe("PENDING");
+    expect(onePayment).toMatchObject({ kind: "PURCHASE", status: "POSTED" });
+    expect(Number(onePayment.amount)).toBe(150);
+    const first = september.items.find((item: any) => item.title === "Laptop (taksit 1/3)");
+    expect(first).toMatchObject({ kind: "INSTALLMENT", status: "POSTED" });
+    expect(Number(first.amount)).toBe(100);
+    // Only this period's share, never the later ones or a full-price posting.
+    expect(september.items.find((item: any) => item.title === "Laptop (taksit 2/3)")).toBeUndefined();
     expect(Number(september.total)).toBe(250);
 
-    // The next statement only carries the installment's second share.
     const october: any = await getAccountStatement(pool, cardAccountId, "2026-10");
-    expect(october.items.find((item: any) => item.title === "Laptop (taksit 2/3)")).toMatchObject({ kind: "INSTALLMENT", status: "PENDING" });
-    expect(Number(october.items.find((item: any) => item.title === "Laptop (taksit 2/3)")?.amount)).toBe(100);
+    expect(october.items.map((item: any) => item.title)).toEqual(["Laptop (taksit 2/3)"]);
+    const november: any = await getAccountStatement(pool, cardAccountId, "2026-11");
+    expect(november.items.map((item: any) => item.title)).toEqual(["Laptop (taksit 3/3)"]);
   });
 
-  it("shows a partial payment truthfully: the actual amount paid, the original plan, and an unchanged statement total", async () => {
-    // 2027 dates: clear of every other test's installment due dates in this
-    // shared book (2026-03-20..2026-11-20), so this period holds only this item.
-    const result = await createInstallmentExpense(pool, ownerId, {
-      bookId, accountId: cardAccountId, fundingAccountId: bankAccountId, categoryId,
-      title: "Çamaşır makinesi", amount: "200", currencyCode: "TRY",
-      transactionDate: "2027-01-05T12:00:00.000Z", installmentCount: 2,
+  it("puts a purchase made on the statement day itself on that statement, and a purchase after it on the next one", async () => {
+    await createInstallmentExpense(pool, ownerId, {
+      bookId, accountId: cardAccountId, categoryId,
+      title: "Statement günü alışverişi", amount: "200", currencyCode: "TRY",
+      transactionDate: "2027-03-10T12:00:00.000Z", installmentCount: 2,
       clientOperationId: crypto.randomUUID(),
     });
-    const firstPlan = result.scheduledTransactions[0] as any;
-    // Pays only 60 of the planned 100 share - a genuine partial payment.
-    await realizeScheduled(pool, ownerId, firstPlan.id, {
-      version: firstPlan.version, amount: "60", clientOperationId: crypto.randomUUID(),
+    await createInstallmentExpense(pool, ownerId, {
+      bookId, accountId: cardAccountId, categoryId,
+      title: "Statement sonrası alışveriş", amount: "200", currencyCode: "TRY",
+      transactionDate: "2027-03-11T12:00:00.000Z", installmentCount: 2,
+      clientOperationId: crypto.randomUUID(),
     });
+    const march: any = await getAccountStatement(pool, cardAccountId, "2027-03");
+    expect(march.items.map((item: any) => item.title)).toEqual(["Statement günü alışverişi (taksit 1/2)"]);
+    const april: any = await getAccountStatement(pool, cardAccountId, "2027-04");
+    expect(april.items.map((item: any) => item.title).sort()).toEqual([
+      "Statement günü alışverişi (taksit 2/2)", "Statement sonrası alışveriş (taksit 1/2)",
+    ]);
+  });
 
-    const january: any = await getAccountStatement(pool, cardAccountId, "2027-01");
-    expect(january.items).toHaveLength(1);
-    const share = january.items[0];
-    expect(share.title).toBe("Çamaşır makinesi (taksit 1/2)");
-    expect(share.status).toBe("COMPLETED");
-    expect(Number(share.amount)).toBe(60);
-    expect(Number(share.plannedAmount)).toBe(100);
-    // The statement's own total still reflects what was actually billed, not what got paid.
-    expect(Number(january.total)).toBe(100);
+  it("keeps installments of a day-31 purchase on consecutive statements even through short months", async () => {
+    const result = await createInstallmentExpense(pool, ownerId, {
+      bookId, accountId: cardAccountId, categoryId,
+      title: "Ayın sonu alışverişi", amount: "300", currencyCode: "TRY",
+      transactionDate: "2027-10-31T12:00:00.000Z", installmentCount: 3,
+      clientOperationId: crypto.randomUUID(),
+    });
+    expect(result.transactions.map((item: any) => dayOf(item.transactionDate))).toEqual(["2027-10-31", "2027-11-30", "2027-12-31"]);
+    // Bought after the 10th, so installment 1 is on the Nov statement, 2 on Dec's, 3 on Jan's.
+    for (const [period, title] of [["2027-11", "(taksit 1/3)"], ["2027-12", "(taksit 2/3)"], ["2028-01", "(taksit 3/3)"]] as const) {
+      const statement: any = await getAccountStatement(pool, cardAccountId, period);
+      expect(statement.items.map((item: any) => item.title)).toEqual([`Ayın sonu alışverişi ${title}`]);
+    }
+  });
+
+  it("cancels a single installment, or every remaining installment of the purchase, atomically", async () => {
+    const before = await cardBalance();
+    const result = await createInstallmentExpense(pool, ownerId, {
+      bookId, accountId: cardAccountId, categoryId,
+      title: "İptal edilecek", amount: "1200", currencyCode: "TRY",
+      transactionDate: "2027-02-05T12:00:00.000Z", installmentCount: 4,
+      clientOperationId: crypto.randomUUID(),
+    });
+    expect(await cardBalance()).toBe(before + 1200);
+    const [one, two, three, four] = result.transactions as any[];
+
+    await reverseTransaction(pool, ownerId, bookId, two.id, crypto.randomUUID(), "Tek taksit iptal");
+    expect(await cardBalance()).toBe(before + 900);
+    expect((await installmentRows(result.installmentGroupId)).map((row) => row.status)).toEqual(["POSTED", "REVERSED", "POSTED", "POSTED"]);
+    const afterSingle: any = await getAccountStatement(pool, cardAccountId, "2027-03");
+    expect(afterSingle.items.find((item: any) => item.title === "İptal edilecek (taksit 2/4)")).toBeUndefined();
+
+    // Picking installment 1 with ALL_INSTALLMENTS takes 3 and 4 down too, and skips the already-reversed 2.
+    await reverseTransaction(pool, ownerId, bookId, one.id, crypto.randomUUID(), "Alışveriş iptal", "ALL_INSTALLMENTS");
+    expect(await cardBalance()).toBe(before);
+    expect((await installmentRows(result.installmentGroupId)).map((row) => row.status)).toEqual(["REVERSED", "REVERSED", "REVERSED", "REVERSED"]);
+    expect(three.id).not.toBe(four.id);
+  });
+
+  it("keeps a corrected installment part of its purchase", async () => {
+    const result = await createInstallmentExpense(pool, ownerId, {
+      bookId, accountId: cardAccountId, categoryId,
+      title: "Düzeltilecek", amount: "200", currencyCode: "TRY",
+      transactionDate: "2027-05-05T12:00:00.000Z", installmentCount: 2,
+      clientOperationId: crypto.randomUUID(),
+    });
+    const second = result.transactions[1] as any;
+    const corrected = await correctTransaction(pool, ownerId, bookId, second.id, crypto.randomUUID(), "Tutar düzeltildi", {
+      bookId, type: "EXPENSE", accountId: cardAccountId, categoryId,
+      title: "Düzeltilecek (taksit 2/2)", amount: "120", currencyCode: "TRY",
+      transactionDate: second.transactionDate, clientOperationId: crypto.randomUUID(),
+    });
+    expect(corrected.transaction).toMatchObject({ installmentGroupId: result.installmentGroupId, installmentNo: 2, installmentCount: 2 });
+    const rows = await installmentRows(result.installmentGroupId);
+    expect(rows.map((row) => [row.installment_no, row.status, Number(row.amount)])).toEqual([[1, "POSTED", 100], [2, "REVERSED", 100], [2, "POSTED", 120]]);
+  });
+
+  it("still lists an older scheduled installment plan on its statement without double-counting the original purchase", async () => {
+    const origin = await createTransaction(pool, ownerId, {
+      bookId, type: "EXPENSE", accountId: cardAccountId, categoryId,
+      title: "Eski plan TV", amount: "600", currencyCode: "TRY",
+      transactionDate: "2027-08-05T12:00:00.000Z", clientOperationId: crypto.randomUUID(),
+    }) as any;
+    await pool.query(
+      `INSERT INTO scheduled_transactions(book_id,account_id,target_account_id,transaction_type,title,amount,currency_code,scheduled_at,origin_transaction_id)
+       VALUES($1,$2,$3,'TRANSFER','Eski plan TV (taksit 1/3)',200,'TRY','2027-08-20T00:00:00.000Z',$4)`,
+      [bookId, bankAccountId, cardAccountId, origin.id],
+    );
+    const august: any = await getAccountStatement(pool, cardAccountId, "2027-08");
+    expect(august.items.map((item: any) => [item.title, item.kind, item.status])).toEqual([["Eski plan TV (taksit 1/3)", "INSTALLMENT", "PENDING"]]);
+    expect(Number(august.total)).toBe(200);
   });
 });

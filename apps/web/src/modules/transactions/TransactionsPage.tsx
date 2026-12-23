@@ -18,7 +18,8 @@ interface TransactionsPageProps {
   costCenters: readonly CostCenterDTO[];
   loading?: boolean;
   onCreateFxConversion?: (values: FxConversionValues) => Promise<unknown>;
-  onDelete: (transaction: TransactionView) => Promise<void>;
+  /** `allInstallments` is true when the user chose to cancel every installment of the same purchase. */
+  onDelete: (transaction: TransactionView, options?: { allInstallments: boolean }) => Promise<void>;
   onEdit: (transaction: TransactionView) => void;
   onLedgerFilterChange: (filter: TransactionLedgerFilter) => Promise<void>;
   onNotify: (message: string) => void;
@@ -99,6 +100,11 @@ export function TransactionsPage({
   const [accountIds, setAccountIds] = useState<readonly UUID[]>([]);
   const [feedback, setFeedback] = useState("");
   const [transactionToDelete, setTransactionToDelete] = useState<TransactionView | null>(null);
+  // Installment purchases are posted up front with each installment dated into
+  // its own statement month, so the ledger would otherwise keep them pinned to
+  // the top; they stay hidden until asked for (or until an explicit end date).
+  const [showFuture, setShowFuture] = useState(false);
+  const [deleteAllInstallments, setDeleteAllInstallments] = useState(true);
   const knownIdsRef = useRef<readonly UUID[]>([]);
 
   useEffect(() => {
@@ -115,9 +121,16 @@ export function TransactionsPage({
   const categoryById = useMemo(() => new Map(categories.map((category) => [category.id, category])), [categories]);
   const costCenterById = useMemo(() => new Map(costCenters.map((item) => [item.id, item])), [costCenters]);
 
+  const hideFuture = !showFuture && !to;
+  const hiddenFutureCount = hideFuture
+    ? transactions.filter((transaction) => transaction.ui.date > today()).length
+    : 0;
+
   const rows = useMemo(() => {
     const needle = search.toLocaleLowerCase("tr-TR").trim();
+    const todayText = today();
     const filtered = transactions.filter((transaction) => {
+      if (hideFuture && transaction.ui.date > todayText) return false;
       if (kind && transaction.ui.kind !== kind) return false;
       if (costCenterId && transaction.costCenterId !== costCenterId) return false;
       const source = transaction.accountId ? accountById.get(transaction.accountId)?.name ?? transaction.accountName ?? "" : "";
@@ -129,7 +142,7 @@ export function TransactionsPage({
     return from
       ? [...filtered].sort((left, right) => left.ui.date.localeCompare(right.ui.date) || Number(left.transactionNo) - Number(right.transactionNo))
       : filtered;
-  }, [accountById, categoryById, costCenterById, costCenterId, from, kind, search, transactions]);
+  }, [accountById, categoryById, costCenterById, costCenterId, from, hideFuture, kind, search, transactions]);
 
   const load = async (next: TransactionLedgerFilter) => {
     if (next.from && next.to && next.from > next.to) {
@@ -175,6 +188,7 @@ export function TransactionsPage({
     setKind("");
     setFrom("");
     setTo("");
+    setShowFuture(false);
     setCostCenterId("");
     setAccountIds(allIds);
     void load({ accountIds: allIds, from: "", to: "" });
@@ -269,6 +283,15 @@ export function TransactionsPage({
 
         <label className="date-filter"><span>Başlangıç</span><input id="transaction-from" type="date" value={from} onChange={(event) => changeFrom(event.target.value)} /></label>
         <label className="date-filter"><span>Bitiş</span><input id="transaction-to" type="date" value={to} onChange={(event) => changeTo(event.target.value)} /></label>
+        <label className="future-toggle" title="Bugünden sonraki tarihli kayıtlar (ör. ileri aylardaki taksitler)">
+          <input
+            id="transaction-show-future"
+            type="checkbox"
+            checked={showFuture}
+            onChange={(event) => setShowFuture(event.target.checked)}
+          />
+          <span>Gelecek tarihliler</span>
+        </label>
         <Button className="compact-button" id="clear-transaction-filters" onClick={clearFilters}>Temizle</Button>
       </div>
 
@@ -276,7 +299,7 @@ export function TransactionsPage({
 
       <article className="panel transaction-panel" aria-busy={loading || undefined}>
         <header className="panel-head">
-          <div><h2>İşlem defteri</h2><p id="transaction-result-count">{rows.length} kayıt bulundu</p></div>
+          <div><h2>İşlem defteri</h2><p id="transaction-result-count">{rows.length} kayıt bulundu{hiddenFutureCount > 0 ? ` · ${hiddenFutureCount} gelecek tarihli kayıt gizli` : ""}</p></div>
           <div className="intro-actions">
             {onCreateFxConversion ? (
               <Button id="open-fx-conversion" onClick={() => setFxDialogOpen(true)}>Döviz al/sat</Button>
@@ -331,7 +354,10 @@ export function TransactionsPage({
                         type="button"
                         className="danger-link"
                         data-delete-transaction={transaction.id}
-                        onClick={() => setTransactionToDelete(transaction)}
+                        onClick={() => {
+                          setDeleteAllInstallments(true);
+                          setTransactionToDelete(transaction);
+                        }}
                       >Sil</button>
                     </>
                   ) : <small>Sistem kaydı</small>}
@@ -348,13 +374,33 @@ export function TransactionsPage({
           id="delete-transaction-dialog"
           open
           title="İşlemi sil"
-          description={`“${transactionToDelete.title}” işlemini silmek istediğinizden emin misiniz?`}
+          description={
+            <>
+              {`“${transactionToDelete.title}” işlemini silmek istediğinizden emin misiniz?`}
+              {transactionToDelete.installmentGroupId ? (
+                <label className="confirm-option">
+                  <input
+                    id="delete-all-installments"
+                    type="checkbox"
+                    checked={deleteAllInstallments}
+                    onChange={(event) => setDeleteAllInstallments(event.target.checked)}
+                  />
+                  <span>
+                    Bu {transactionToDelete.installmentCount} taksitli alışverişin tüm taksitlerini birlikte sil
+                  </span>
+                </label>
+              ) : null}
+            </>
+          }
           warning="Finansal kayıt fiziksel olarak silinmez. Bakiyeyi geri alan bir ters kayıt oluşturulacaktır."
           confirmLabel="Ters kayıtla sil"
           pendingLabel="İşlem siliniyor"
           errorFormatter={errorMessage}
           onClose={() => setTransactionToDelete(null)}
-          onConfirm={() => onDelete(transactionToDelete)}
+          onConfirm={() =>
+            transactionToDelete.installmentGroupId
+              ? onDelete(transactionToDelete, { allInstallments: deleteAllInstallments })
+              : onDelete(transactionToDelete)}
         />
       ) : null}
       {fxDialogOpen && onCreateFxConversion ? (

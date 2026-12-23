@@ -26,6 +26,23 @@ export class Money {
     const remainder = this.minor - base * divisor;
     return Array.from({ length: count }, (_, index) => new Money(index === count - 1 ? base + remainder : base));
   }
+
+  /**
+   * Like `divideEvenly`, but every share except the last is truncated to a whole
+   * number of `fractionDigits` decimals (2 = kuruş) and the last share absorbs
+   * the leftover, the way a bank splits an installment purchase: 6641.37 over 6
+   * is 1106.89 five times and 1106.92 once, never a half-kuruş share.
+   */
+  divideEvenlyToUnit(count: number, fractionDigits = 2): Money[] {
+    if (!Number.isInteger(fractionDigits) || fractionDigits < 0 || fractionDigits > 6) {
+      throw new Error("fractionDigits must be an integer between 0 and 6");
+    }
+    const unit = 10n ** BigInt(6 - fractionDigits);
+    const divisor = BigInt(count);
+    const base = (this.minor / divisor / unit) * unit;
+    const last = this.minor - base * (divisor - 1n);
+    return Array.from({ length: count }, (_, index) => new Money(index === count - 1 ? last : base));
+  }
   toString(): string {
     const sign = this.minor < 0n ? "-" : "";
     const absolute = this.minor < 0n ? -this.minor : this.minor;
